@@ -119,7 +119,7 @@ If Crunchyroll rate-limits an episode anyway, it's retried in place (starting at
 
 Yes, Crunchyroll uses DRM-only content. This file is used to get a Widevine license, which gives the keys to decrypt the media.
 
-If you don't have a rooted Android device or are just lazy, search "ready to use cdms" and you'll find plenty of websites providing those files.
+The downloader does not fetch or provision Widevine device credentials. Use only a `.wvd` file or credential pair that you obtained through an authorized source, and keep those credentials private.
 
 ## License
 
