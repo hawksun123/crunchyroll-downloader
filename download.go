@@ -18,8 +18,12 @@ import (
 	"github.com/unki2aut/go-mpd"
 )
 
-const maxWorkers = 10
+// defaultWorkers is the default value of the --workers flag.
+const defaultWorkers = 10
 
+// buildUrl turns a DASH SegmentTemplate string into a real URL.
+// Example: "$RepresentationID$/seg-$Number$.m4s" -> "<base>video1/seg-00007.m4s".
+// partNum is a pointer so that nil means "no segment number" (the init segment).
 func buildUrl(base, representationId, file string, partNum *int64) string {
 	if partNum != nil {
 		file = strings.ReplaceAll(file, "$Number$", fmt.Sprintf("%05d", *partNum))
@@ -28,6 +32,9 @@ func buildUrl(base, representationId, file string, partNum *int64) string {
 	return base + strings.ReplaceAll(file, "$RepresentationID$", representationId)
 }
 
+// downloadPart GETs one media segment fully into memory. Network errors, non-200
+// statuses and body-read errors are retried up to 5 times with a linear delay
+// (2s, 4s, 6s, 8s). Python equivalent: requests.get(...) inside a retry loop.
 func downloadPart(url string) ([]byte, error) {
 	maxRetries := 5
 	for attempt := 0; attempt < maxRetries; attempt++ {
@@ -70,6 +77,10 @@ func downloadPart(url string) ([]byte, error) {
 	return nil, fmt.Errorf("failed after %d retries", maxRetries)
 }
 
+// getFilename creates an empty temporary file and returns its path. The kind of
+// file depends on the manifest: nil set means a subtitle file (extension subExt,
+// default "ass"); a set with video heights means .mp4 video; otherwise .mp3 audio
+// (the extension is only a label, the data is still MP4/AAC).
 func getFilename(set *mpd.AdaptationSet, subExt string) string {
 	if set == nil {
 		if subExt == "" {
@@ -95,7 +106,7 @@ func getFilename(set *mpd.AdaptationSet, subExt string) string {
 // written. Without it the workers race arbitrarily far ahead of the sequential
 // writer whenever an early segment is slow, which is what exhausted memory on
 // movie-length titles.
-const maxBufferedSegments = maxWorkers * 2
+const maxBufferedSegments = defaultWorkers * 2
 
 // streamSegments fetches every url concurrently but writes the payloads to w
 // strictly in index order, releasing each one as soon as it has been written.
@@ -133,12 +144,14 @@ func streamSegments(w io.Writer, urls []string, fetch func(string) ([]byte, erro
 	// any moment are always the lowest outstanding ones. That ordering is what
 	// guarantees the writer's next index is always held by a live worker and
 	// can never be starved by later segments hogging every slot.
-	slots := make(chan struct{}, maxBufferedSegments)
+	// --workers controls concurrency; the in-memory bound scales with it (2x).
+	workers := max(*workerCount, 1)
+	slots := make(chan struct{}, workers*2)
 	var next atomic.Int64
 	var fetched atomic.Int64
 
 	var wg sync.WaitGroup
-	for n := 0; n < maxWorkers; n++ {
+	for n := 0; n < workers; n++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -207,6 +220,12 @@ func streamSegments(w io.Writer, urls []string, fetch func(string) ([]byte, erro
 	return failure
 }
 
+// downloadParts downloads one track of a SegmentTemplate manifest:
+//  1. fetch the init segment (MP4 headers, needed to find the encryption KID)
+//  2. expand the segment timeline into a list of segment URLs
+//  3. stream all segments, in order, into "<tmp>.enc" (still encrypted)
+//  4. decrypt "<tmp>.enc" into "<tmp>" with the matching Widevine key
+//  5. return the decrypted path (the .enc file is deleted by the defers)
 func downloadParts(title string, baseUrl, representationId *string, set *mpd.AdaptationSet, keys []*widevine.Key) (string, error) {
 	initUrl := buildUrl(*baseUrl, *representationId, *set.SegmentTemplate.Initialization, nil)
 	initData, err := downloadPart(initUrl)
@@ -297,6 +316,8 @@ func downloadVideoTrack(manifest *mpd.MPD, sets []onDemandAdaptationSet, quality
 	return downloadParts("Downloading video", baseUrl, representationId, videoSet, keys)
 }
 
+// downloadSubs saves one subtitle/caption file (small, not encrypted) to a
+// temporary file and returns its path.
 func downloadSubs(url, format string) (string, error) {
 	req, err := http.NewRequest(http.MethodGet, url, nil)
 	if err != nil {
@@ -470,6 +491,26 @@ func availableSubtitleLangs(tracks map[string]*Subtitle) []string {
 	return available
 }
 
+// downloadEpisode downloads and muxes ONE episode into an MKV. Steps (see also
+// CODE_FLOW.md, "downloadEpisode step by step"):
+//  1. Build output path; return early if the file already exists.
+//  2. Resolve audio locales -> playback GUIDs; drop unavailable ones.
+//  3. Wait for the inter-episode backoff (if --download-delay is set).
+//  4. Register a deferred cleanup (runs on every exit path) that releases
+//     playback tokens and converts any panic into the returned error.
+//  5. getEpisode() per dub: manifest URL, playback token, subtitles, captions.
+//  6. Merge/expand/filter subtitle and caption locale lists.
+//  7. Start goroutines (Go's lightweight threads): one per subtitle, one per
+//     dub. Dub #0 also downloads the video. Each goroutine writes only to its
+//     own slot in subTracks/audioTracks, so no lock is needed for the results.
+//  8. wg.Wait() blocks until all goroutines finish (like thread.join()).
+//  9. mergeEverything() runs ffmpeg to produce the final MKV.
+//
+// Error style: Go has no exceptions. Functions return (value, error) and callers
+// check "if err != nil". Here, worker errors are collected in firstErr and then
+// re-raised with panic(); the deferred function recovers it and stores it in the
+// named result "err", which is how rate limiting (ErrRateLimited) reaches
+// downloadEpisodeWithRetry.
 func downloadEpisode(baseContentId string, info EpisodeInfo, audioLangs, subsLangs, ccLangs []string, videoQuality, audioQuality *string, baseDirectory string) (err error) {
 	cleanSeriesTitle := sanitizeFilename(info.EpisodeMetadata.SeriesTitle)
 	cleanEpisodeTitle := sanitizeFilename(info.Title)
@@ -779,6 +820,9 @@ func downloadEpisodeWithRetry(baseContentId string, info EpisodeInfo, audioLangs
 	}
 }
 
+// downloadSeason converts each catalog entry (SeasonEpisode) into the EpisodeInfo
+// shape used by downloadEpisode and downloads the episodes one after another
+// (sequentially; parallelism only exists inside a single episode).
 func downloadSeason(videoQuality, audioQuality *string, audioLangs, subsLangs, ccLangs []string, episodes []SeasonEpisode, baseDirectory string) {
 	fmt.Printf("Downloading season %v of %s (%v episodes)\n\n", episodes[0].SeasonNumber, episodes[0].SeriesTitle, len(episodes))
 

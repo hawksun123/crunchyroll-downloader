@@ -16,7 +16,7 @@ You won't be banned or anything, I downloaded all Kaguya-Sama seasons to test du
 - Supports choosing the audio and video quality
 - Decrypts Widevine DRM (requires: a `.wvd` file or `client_id.bin` and `private_key.pem` files)
 - Adds metadata (like episode name) to the MKV container
-- Parallel segment downloads (10 workers) for faster downloads
+- Parallel segment downloads (10 by default, see `-workers`) for faster downloads
 - Retry with backoff on connection errors
 - Batch download from a list of URLs
 
@@ -58,6 +58,8 @@ Usage of ./crunchyroll-downloader:
         URL of the episode/season to download
   -video-quality string
         Video quality (default "1080p")
+  -workers int
+        Number of parallel segment downloads per track (higher may be faster on slow connections, but risks rate limiting) (default 10)
 ```
 
 Ex: to download the first season of *Hell's Paradise*:

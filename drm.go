@@ -97,6 +97,9 @@ type CrunchyrollWidevineLicenseResponse struct {
 	License string `json:"license"`
 }
 
+// sendChallenge POSTs the Widevine license challenge (binary) to Crunchyroll's
+// license server and returns the raw license bytes (the JSON "license" field is
+// base64 encoded). Uses DoRequest so an expired bearer token is refreshed.
 func sendChallenge(contentId, videoToken string, challenge []byte) ([]byte, error) {
 	req, err := http.NewRequest(http.MethodPost, "https://www.crunchyroll.com/license/v1/license/widevine", bytes.NewReader(challenge))
 	if err != nil {
@@ -133,6 +136,9 @@ func sendChallenge(contentId, videoToken string, challenge []byte) ([]byte, erro
 	return decoded, nil
 }
 
+// getWidevineDevice scans the current directory for a user-supplied device:
+// either a single *.wvd file, or the pair client_id.bin + private_key.pem.
+// Returns (nil, nil) when nothing is found; the caller reports that.
 func getWidevineDevice() (*widevine.Device, error) {
 	var clientID []byte
 	var privateKey []byte
@@ -172,6 +178,10 @@ func getWidevineDevice() (*widevine.Device, error) {
 	return nil, nil
 }
 
+// getLicense runs the Widevine handshake for one playback version:
+// PSSH (base64, from the MPD) -> normalize system ID -> build challenge with the
+// local device -> send to license server -> parse the returned content keys
+// (each key has a KID and a 16-byte key; decryptMP4 later picks the right one).
 func getLicense(psshData, contentId, videoToken string) ([]*widevine.Key, error) {
 	device, err := getWidevineDevice()
 	if device == nil {

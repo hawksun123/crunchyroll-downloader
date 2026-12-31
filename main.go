@@ -20,6 +20,7 @@ var (
 	etpRt         = flag.String("etp-rt", "", "The \"etp_rt\" cookie value of your account")
 	debug         = flag.Bool("debug-manifest", false, "Log raw episode playback JSON and manifest XML")
 	downloadDelay = flag.Duration("download-delay", 0, "Minimum delay between episode downloads, to help avoid Crunchyroll's rate limiting (e.g. \"30s\", \"2m\")")
+	workerCount   = flag.Int("workers", defaultWorkers, "Number of parallel segment downloads per track (higher may be faster on slow connections, but risks rate limiting)")
 	output        = flag.String("output-dir", ".", "Target base path for downloading")
 )
 
@@ -64,6 +65,9 @@ func parseUrl(url string) (contentType, contentId string) {
 	return "", ""
 }
 
+// processUrl handles one user URL: "/watch/<id>" downloads a single episode,
+// "/series/<id>" downloads one season (--season N) or every season.
+// Flags are package-level pointers (*audioLang etc.), hence the "*" dereferences.
 func processUrl(url string) {
 	contentType, contentId := parseUrl(url)
 	if contentType == "" || contentId == "" {
@@ -116,6 +120,9 @@ func processUrl(url string) {
 	}
 }
 
+// main is the program entry point. Order: parse flags -> validate input ->
+// find ffmpeg -> log in (etp_rt cookie -> bearer token) -> create backoff ->
+// processUrl() for the single --url or each line of --file.
 func main() {
 	url := flag.String("url", "", "URL of the episode/season to download")
 	urlsFile := flag.String("file", "", "Path to a text file with one URL per line")

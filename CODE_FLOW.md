@@ -81,7 +81,7 @@ The downloader supports two manifest layouts.
 
 ### SegmentTemplate
 
-`downloadParts()` downloads the initialization segment, expands the segment timeline, and builds every media URL. `streamSegments()` uses up to ten workers while a sequential writer preserves segment order. A bounded slot queue prevents long titles from consuming unbounded memory. The completed encrypted temporary file is then decrypted.
+`downloadParts()` downloads the initialization segment, expands the segment timeline, and builds every media URL. `streamSegments()` uses `--workers` workers (default 10) per track while a sequential writer preserves segment order. A bounded slot queue prevents long titles from consuming unbounded memory. The completed encrypted temporary file is then decrypted.
 
 ### SegmentBase on-demand
 
@@ -102,7 +102,7 @@ Playback `429` responses become `ErrRateLimited`. `downloadEpisodeWithRetry()` w
 - converts WebVTT subtitles to SRT while preserving ASS tracks;
 - assigns language and title metadata;
 - marks the first audio and first non-CC subtitle as defaults;
-- marks captions as optional non-default tracks;
+- marks captions as optional non-default tracks (see "Subtitles vs captions" below);
 - writes episode and series metadata to the MKV container.
 
 After a successful mux, temporary media and subtitle files are removed and the final output path is printed.
@@ -123,3 +123,146 @@ After a successful mux, temporary media and subtitle files are removed and the f
 | `output.go` | FFmpeg stream mapping, metadata, and MKV creation |
 | `ffmpeg.go` | FFmpeg discovery |
 | `backoff.go` | Episode spacing and rate-limit delay state |
+
+## Go reading guide (for Python readers)
+
+| Go | Python meaning |
+| --- | --- |
+| `func f(a int) (string, error)` | function returning a value plus an error; no exceptions |
+| `x, err := f()` / `if err != nil { return err }` | `try: x = f() except: raise` |
+| `panic(v)` / `recover()` | `raise` / `except` (used only for fatal per-episode failures) |
+| `defer fn()` | `finally:`; runs when the function exits, in reverse order |
+| `go func() {...}()` | start a thread (goroutine; much cheaper) |
+| `sync.WaitGroup` (`Add`, `Done`, `Wait`) | join a group of threads |
+| `sync.Mutex` (`Lock`/`Unlock`) | `threading.Lock` |
+| `chan T` | `queue.Queue`; `make(chan struct{}, n)` is a semaphore of size n |
+| `*string`, `&x`, `*p` | pointer / reference; `nil` is `None`. Flags are pointers, so `*output` reads the value |
+| `[]string`, `map[string]string` | `list[str]`, `dict[str, str]` |
+| `struct` with `json:"x"` tags | dataclass; the tag names the JSON key |
+| `_ = f()` or `x, _ := f()` | deliberately ignore a result |
+| `%s %d %v` in `fmt.Printf` | `%`-style formatting; `%v` is "any value", `%05d` pads zeros |
+| `package main` + many files | all `.go` files in the folder act as one module; no imports between them |
+| `*_test.go` | unit tests (`go test ./...`); not part of the program |
+
+## downloadEpisode step by step
+
+```text
+downloadEpisode(contentId, info, langs...)
+ |
+ +-- 1. outputFile = <outdir>/<Series>/<Series> SxxExx - <Title> [1080p].mkv
+ |      exists? -> print "skipping", return
+ |
+ +-- 2. guidByLocale = {"ja-JP": guid1, "en-US": guid2, ...}   (buildGuidByLocale)
+ |      audioLangs = expandLangs(...)      "ALL" -> every available dub
+ |      versions   = [(locale, guid)] for locales that exist
+ |
+ +-- 3. backoff.wait()                      only sleeps if --download-delay set
+ |
+ +-- 4. defer cleanup:  backoff.done(); deleteStream() for each open token;
+ |                      recover() from panic -> set returned err
+ |
+ +-- 5. for each version: getEpisode(guid) -> {ManifestURL, Token, Subtitles, Captions}
+ |      if ALL subs/cc: also fetch unselected dubs (only for their captions)
+ |
+ +-- 6. subtitles, captions = mergeSubtitleAndCaptions(...)
+ |      expandLangs + filterAvailableLangs -> final subJobs list
+ |
+ +-- 7. concurrent goroutines (all joined by wg.Wait()):
+ |
+ |      [per subtitle]  downloadSubs(url) -> subTracks[j]
+ |
+ |      [per dub i]     parseManifest(MPD url)
+ |                      getPssh -> getLicense -> keys (Widevine)
+ |                      if i == 0:  goroutine A: downloadVideoTrack -> videoFile
+ |                                  this goroutine: downloadAudioTrack -> audioTracks[0]
+ |                      else:       downloadAudioTrack -> audioTracks[i]
+ |                      deleteStream(token)   (release the playback session)
+ |
+ +-- 8. any worker error -> first one is kept (firstErr) -> panic(firstErr)
+ |      -> deferred cleanup recovers it -> returned as err
+ |
+ +-- 9. mergeEverything(video, audio[], subs[], outputFile)   (ffmpeg)
+```
+
+## downloadParts / streamSegments in detail
+
+```text
+init segment  -> kept in memory (needed later to read the encryption KID)
+timeline      -> [1..N] segment numbers -> N URLs
+W worker goroutines (W = --workers, default 10):
+    take a "slot" (max 2*W segments held in memory)   <- memory limit
+    take the next lowest unclaimed index i
+    fetch URL i (up to 5 tries)  -> payload[i], ready[i] = true, wake writer
+1 writer goroutine:
+    for i in 0..N-1: wait until ready[i]; write to <tmp>.enc; free slot
+```
+
+Workers download out of order, but the writer always writes in order so the file
+is a valid fragmented MP4. After it finishes, `decryptMP4()` reads the KID from
+the init segment, selects the license key with the same KID, and writes the
+decrypted file. The `.enc` file is deleted when `downloadParts` returns.
+
+## Retry and delay layers
+
+| Layer | Where | Behaviour |
+| --- | --- | --- |
+| Segment retry | `downloadPart` | 5 tries, waits 2s, 4s, 6s, 8s |
+| Token refresh | `DoRequest` | on HTTP 401: new token, retry once |
+| Rate limit (429) | `downloadEpisodeWithRetry` | wait 1 min (or `--download-delay` if bigger), doubling each consecutive hit, max 30 min; retries same episode |
+| Spacing | `backoff.wait/done` | enforce `--download-delay` between episodes |
+
+## Why Go instead of Python for this tool
+
+Benefits that apply here:
+
+- Single self-contained `.exe`; users do not install Python or pip packages.
+- Concurrency is NOT a decisive reason. The 10 segment workers and the parallel
+  dub, video and subtitle jobs are I/O-bound, and Python threads
+  (`ThreadPoolExecutor`) handle that equally well. Decryption runs once per
+  track after download, and a Python port would use a native AES library that
+  releases the GIL. Go's real edge is simpler general-purpose CPU parallelism
+  (no GIL), which this tool barely needs.
+- Memory is NOT a language advantage. A 20 GB download does not need 20 GB of
+  RAM in either language; what matters is how much is held at once. This tool
+  caps it by design (2 x `--workers` slots, ordered writer streaming to disk).
+  Python could use the same pattern; accumulating all segments in a list would
+  be equally bad in Go.
+- Static typing catches many mistakes at compile time (JSON structs, nil checks).
+- Easy cross-compiling (`GOOS=linux go build`) for Windows, Linux, macOS.
+- Fast startup and easy distribution.
+
+Costs: more verbose code (explicit error handling), fewer ready-made scripting
+helpers, and a compile step. A Python port is feasible (`requests`, `pywidevine`,
+`mpegdash`, `subprocess` for ffmpeg, `threading`/`concurrent.futures`) but
+would be a rewrite of roughly 2,500 lines and would need separate testing, so
+this repository keeps Go and documents it instead.
+
+## Workers and Crunchyroll's concurrent-stream limit
+
+- `--workers N` (default 10, minimum 1) sets parallel segment downloads **per
+  track**. Video plus two dubs can therefore have about 3 x N requests in flight.
+- Segment requests are plain CDN GETs and do not count as viewers.
+- Crunchyroll's "concurrent view" limit counts **playback sessions**. Each dub
+  opens one session in `getEpisode()` (a token), released by `deleteStream()`.
+  With `ALL` subtitle/caption requests, extra sessions are opened briefly for
+  unselected dubs. A browser playing at the same time also uses one session.
+- A higher `--workers` helps only if the link is not already saturated, and
+  raises the risk of HTTP 429 rate limiting. Gains usually flatten above ~16.
+
+## Subtitles vs captions (default track rule)
+
+- **Subtitles** (`--subs-lang`) are translation scripts, usually identical across
+  dubs (for example English text over Japanese audio).
+- **Captions / CC** (`--cc-lang`) transcribe one specific dub in that dub's own
+  language and include sound descriptions and speaker labels, for hearing-impaired
+  viewers. They are only downloaded when requested.
+- `mergeEverything()` marks only the first audio and the first non-CC subtitle as
+  default. Captions are never default: in the common case (Japanese audio, English
+  subtitles) an English caption track would not match the audio and would add
+  sound-effect text. The default flag only affects automatic player selection;
+  every track can still be chosen manually.
+- Known limitation: the code does not pair an audio track with its own caption
+  track. With `--audio-lang en-US --cc-lang en-US` and no `--subs-lang`, the
+  caption track is the matching one but is still not default. A possible
+  improvement is to default the caption whose locale equals the first audio
+  locale when no regular subtitle is present (change in `output.go`).
