@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -20,7 +21,7 @@ var (
 	etpRt         = flag.String("etp-rt", "", "The \"etp_rt\" cookie value of your account")
 	debug         = flag.Bool("debug-manifest", false, "Log raw episode playback JSON and manifest XML")
 	downloadDelay = flag.Duration("download-delay", 0, "Minimum delay between episode downloads, to help avoid Crunchyroll's rate limiting (e.g. \"30s\", \"2m\")")
-	workerCount   = flag.Int("workers", defaultWorkers, "Number of parallel segment downloads per track (higher may be faster on slow connections, but risks rate limiting)")
+	workersFlag   = flag.String("workers", strconv.Itoa(defaultWorkers), "Number of parallel segment downloads per track (higher may be faster but risks rate limiting), or auto to benchmark and cache a value for the current network")
 	output        = flag.String("output-dir", ".", "Target base path for downloading")
 )
 
@@ -133,6 +134,20 @@ func main() {
 		os.Exit(1)
 	}
 
+	if err := configureWorkers(*workersFlag); err != nil {
+		fmt.Fprintf(os.Stderr, "Invalid -workers value: %s\n", err)
+		os.Exit(1)
+	}
+	if autoTuneWorkers {
+		if workersAutoTuned {
+			fmt.Printf("Using %d workers (cached for this network).\n", workerCount)
+		} else {
+			fmt.Printf("Auto worker mode selected (safe starting point: %d; segmented tracks may tune higher).\n", defaultWorkers)
+		}
+	} else {
+		fmt.Printf("Using %d workers.\n", workerCount)
+	}
+
 	if *etpRt == "" {
 		fmt.Println("You must specify the \"-etp-rt\" option!\n- Open Crunchyroll on your browser and log in.\n- Open developer tools (Ctrl+Shift+I), go to \"Application\", and then \"Cookies\".\n- The value of the \"ept_rt\" cookie is what you need to input into this option.")
 		os.Exit(1)
@@ -176,12 +191,16 @@ func main() {
 		}
 
 		fmt.Printf("Found %d URLs to download\n\n", len(urls))
+		restoreProgressTerminal := beginProgressOutput()
+		defer restoreProgressTerminal()
 		for i, u := range urls {
 			fmt.Printf("=== [%d/%d] %s ===\n", i+1, len(urls), u)
 			processUrl(u)
 			fmt.Println()
 		}
 	} else {
+		restoreProgressTerminal := beginProgressOutput()
+		defer restoreProgressTerminal()
 		processUrl(*url)
 	}
 }

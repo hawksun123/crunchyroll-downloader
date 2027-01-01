@@ -16,7 +16,7 @@ You won't be banned or anything, I downloaded all Kaguya-Sama seasons to test du
 - Supports choosing the audio and video quality
 - Decrypts Widevine DRM (requires: a `.wvd` file or `client_id.bin` and `private_key.pem` files)
 - Adds metadata (like episode name) to the MKV container
-- Parallel segment downloads (10 by default, see `-workers`) for faster downloads
+- Parallel segment downloads (10 by default, see `-workers`); `-workers auto` benchmarks real segments and caches a worker count for the current network
 - Retry with backoff on connection errors
 - Batch download from a list of URLs
 
@@ -58,9 +58,11 @@ Usage of ./crunchyroll-downloader:
         URL of the episode/season to download
   -video-quality string
         Video quality (default "1080p")
-  -workers int
-        Number of parallel segment downloads per track (higher may be faster on slow connections, but risks rate limiting) (default 10)
+  -workers string
+        Number of parallel segment downloads per track (higher may be faster but risks rate limiting), or auto to benchmark and cache a value for the current network (default "10")
 ```
+
+Use `--workers auto` to benchmark actual Crunchyroll segments, show the selected worker count, and reuse it while your network interfaces and addresses stay the same. It starts from the known-safe default of 10, then tests 12, 16, and up to 20 workers, keeping a higher count only when throughput improves. If a higher-concurrency probe fails, it retries at the best previously successful count. Benchmark segments are written batch-by-batch to the output, so they are not fetched twice or retained across test levels. On-demand single-file tracks use one continuous request, so parallel segment workers do not apply to them. Use a numeric value to choose a different count manually.
 
 Ex: to download the first season of *Hell's Paradise*:
 ```shell

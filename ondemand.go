@@ -301,6 +301,10 @@ func videoOrAudio(isVideo bool) string {
 // range for key selection, then the remainder of the file (from the start of the
 // index range to EOF) streamed to disk, then decrypts the whole thing.
 func downloadOnDemandParts(title string, rep onDemandRepresentation, isVideo bool, keys []*widevine.Key) (string, error) {
+	if autoTuneWorkers {
+		setProgressStatus(workerProgressStatus(true))
+	}
+
 	initStart, initEnd, err := parseByteRange(rep.InitRange)
 	if err != nil {
 		return "", fmt.Errorf("parse init range: %w", err)

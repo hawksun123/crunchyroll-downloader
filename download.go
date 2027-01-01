@@ -115,8 +115,15 @@ const maxBufferedSegments = defaultWorkers * 2
 //
 // onProgress, if non-nil, is called with the running count of fetched segments.
 func streamSegments(w io.Writer, urls []string, fetch func(string) ([]byte, error), onProgress func(fetched int64)) error {
+	return streamSegmentsFrom(w, urls, fetch, onProgress, 0, currentWorkerCount())
+}
+
+func streamSegmentsFrom(w io.Writer, urls []string, fetch func(string) ([]byte, error), onProgress func(fetched int64), startIndex, workers int) error {
 	total := len(urls)
-	if total == 0 {
+	if startIndex < 0 || startIndex > total {
+		return fmt.Errorf("invalid starting segment index %d for a track with %d segments", startIndex, total)
+	}
+	if startIndex == total {
 		return nil
 	}
 
@@ -145,10 +152,12 @@ func streamSegments(w io.Writer, urls []string, fetch func(string) ([]byte, erro
 	// guarantees the writer's next index is always held by a live worker and
 	// can never be starved by later segments hogging every slot.
 	// --workers controls concurrency; the in-memory bound scales with it (2x).
-	workers := max(*workerCount, 1)
+	workers = max(workers, 1)
 	slots := make(chan struct{}, workers*2)
 	var next atomic.Int64
+	next.Store(int64(startIndex))
 	var fetched atomic.Int64
+	fetched.Store(int64(startIndex))
 
 	var wg sync.WaitGroup
 	for n := 0; n < workers; n++ {
@@ -190,7 +199,7 @@ func streamSegments(w io.Writer, urls []string, fetch func(string) ([]byte, erro
 	writerDone := make(chan struct{})
 	go func() {
 		defer close(writerDone)
-		for i := 0; i < total; i++ {
+		for i := startIndex; i < total; i++ {
 			mu.Lock()
 			for !ready[i] && failure == nil {
 				cond.Wait()
@@ -253,6 +262,9 @@ func downloadParts(title string, baseUrl, representationId *string, set *mpd.Ada
 		return "", fmt.Errorf("writing init segment: %w", err)
 	}
 
+	if autoTuneWorkers {
+		setProgressStatus(workerProgressStatus(false))
+	}
 	bar := newProgressBar(title, int64(total), "segments")
 	var totalBytes atomic.Int64
 	fetch := func(url string) ([]byte, error) {
@@ -262,9 +274,18 @@ func downloadParts(title string, baseUrl, representationId *string, set *mpd.Ada
 		}
 		return data, err
 	}
-	err = streamSegments(encFile, urls, fetch, func(fetched int64) {
+	onProgress := func(fetched int64) {
 		bar.update(fetched, totalBytes.Load())
-	})
+	}
+	sampled := 0
+	if autoTuneWorkers && len(urls) > 0 {
+		sampled, err = tuneWorkersIfNeeded(encFile, urls, fetch, onProgress)
+		if err != nil {
+			bar.finish()
+			return "", fmt.Errorf("benchmarking segment workers: %w", err)
+		}
+	}
+	err = streamSegmentsFrom(encFile, urls, fetch, onProgress, sampled, currentWorkerCount())
 	bar.finish()
 	if err != nil {
 		return "", err
@@ -787,6 +808,11 @@ func downloadEpisode(baseContentId string, info EpisodeInfo, audioLangs, subsLan
 	}
 
 	wg.Wait()
+	if autoTuneWorkers {
+		summary := workerStatusSummary()
+		clearProgressStatus()
+		fmt.Println(summary)
+	}
 	if firstErr != nil {
 		panic(firstErr)
 	}

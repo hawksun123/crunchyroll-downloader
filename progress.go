@@ -26,9 +26,12 @@ const (
 // in place as they advance. It exists so parallel video/audio downloads can both
 // report progress without clobbering each other's terminal lines.
 var progressRenderer = struct {
-	mu    sync.Mutex
-	bars  []*progressBar
-	lines int
+	mu          sync.Mutex
+	bars        []*progressBar
+	status      string
+	lastStatus  string
+	lines       int
+	interactive bool
 }{}
 
 // byteSample pairs a cumulative byte count with the time it was observed, for
@@ -41,11 +44,20 @@ type byteSample struct {
 // progressBar tracks the completion of a single download and renders one line
 // of the progress display.
 type progressBar struct {
-	title   string // what is being downloaded, e.g. "video" or "audio 日本語"
-	label   string // unit shown after the count, e.g. "segments"
-	total   int64
-	current int64
-	samples []byteSample // recent (time, bytes) observations for the rate
+	title            string // what is being downloaded, e.g. "video" or "audio 日本語"
+	label            string // unit shown after the count, e.g. "segments"
+	total            int64
+	current          int64
+	lastPlainPercent int64
+	samples          []byteSample // recent (time, bytes) observations for the rate
+}
+
+func beginProgressOutput() func() {
+	restore, interactive := enableProgressTerminal()
+	progressRenderer.mu.Lock()
+	progressRenderer.interactive = interactive
+	progressRenderer.mu.Unlock()
+	return restore
 }
 
 // newProgressBar registers a bar for a download. Callers that do not know the
@@ -57,6 +69,20 @@ func newProgressBar(title string, total int64, label string) *progressBar {
 	progressRenderer.bars = append(progressRenderer.bars, b)
 	renderLocked()
 	return b
+}
+
+func setProgressStatus(status string) {
+	progressRenderer.mu.Lock()
+	defer progressRenderer.mu.Unlock()
+	if progressRenderer.status == status {
+		return
+	}
+	progressRenderer.status = status
+	renderLocked()
+}
+
+func clearProgressStatus() {
+	setProgressStatus("")
 }
 
 // setTotal records the total once it is known, ignoring later calls so a
@@ -94,6 +120,15 @@ func (b *progressBar) update(current, bytes int64) {
 func (b *progressBar) finish() {
 	progressRenderer.mu.Lock()
 	defer progressRenderer.mu.Unlock()
+	if !progressRenderer.interactive {
+		titleWidth := 0
+		for _, bar := range progressRenderer.bars {
+			if w := displayWidth(bar.title); w > titleWidth {
+				titleWidth = w
+			}
+		}
+		logProgressBarLocked(b, titleWidth, true)
+	}
 	for i, bar := range progressRenderer.bars {
 		if bar == b {
 			progressRenderer.bars = append(progressRenderer.bars[:i], progressRenderer.bars[i+1:]...)
@@ -139,13 +174,12 @@ func (b *progressBar) rateMbps() float64 {
 func (b *progressBar) renderLine(titleWidth int) string {
 	current := b.current
 	total := b.total
-	percent := int64(0)
+	percent := b.completionPercent()
 	filled := 0
 	if total > 0 {
 		if current > total {
 			current = total
 		}
-		percent = current * 100 / total
 		filled = int(current * progressWidth / total)
 	}
 
@@ -173,28 +207,81 @@ func (b *progressBar) renderLine(titleWidth int) string {
 // renderLocked rewrites every bar on its own line, moving the cursor back over
 // the previous frame first. It must be called with progressRenderer.mu held.
 func renderLocked() {
+	if !progressRenderer.interactive {
+		if progressRenderer.status != progressRenderer.lastStatus {
+			if progressRenderer.status != "" {
+				fmt.Println(progressRenderer.status)
+			}
+			progressRenderer.lastStatus = progressRenderer.status
+		}
+		titleWidth := 0
+		for _, b := range progressRenderer.bars {
+			if w := displayWidth(b.title); w > titleWidth {
+				titleWidth = w
+			}
+		}
+		for _, b := range progressRenderer.bars {
+			logProgressBarLocked(b, titleWidth, false)
+		}
+		return
+	}
+
+	lines := progressLines(progressRenderer.status, progressRenderer.bars)
+	previous := progressRenderer.lines
+	if previous > 0 {
+		fmt.Printf("%s[%dA", esc, previous)
+	}
+	for _, line := range lines {
+		fmt.Printf("\r%s[2K%s\n", esc, line)
+	}
+	for i := len(lines); i < previous; i++ {
+		fmt.Printf("\r%s[2K%s[1B", esc, esc)
+	}
+	if previous > len(lines) {
+		fmt.Printf("%s[%dA", esc, previous-len(lines))
+	}
+	progressRenderer.lines = len(lines)
+}
+
+func logProgressBarLocked(b *progressBar, titleWidth int, final bool) {
+	percent := b.completionPercent()
+	if final {
+		if b.lastPlainPercent < 100 {
+			fmt.Println(b.renderLine(titleWidth))
+			b.lastPlainPercent = 100
+		}
+		return
+	}
+	if percent >= b.lastPlainPercent+10 || percent == 100 {
+		fmt.Println(b.renderLine(titleWidth))
+		b.lastPlainPercent = percent / 10 * 10
+	}
+}
+
+func progressLines(status string, bars []*progressBar) []string {
 	titleWidth := 0
-	for _, b := range progressRenderer.bars {
+	for _, b := range bars {
 		if w := displayWidth(b.title); w > titleWidth {
 			titleWidth = w
 		}
 	}
 
-	prev := progressRenderer.lines
-	if prev > 0 {
-		fmt.Printf("%s[%dA", esc, prev)
+	lines := make([]string, 0, len(bars)+1)
+	if status != "" {
+		lines = append(lines, status)
 	}
-	for _, b := range progressRenderer.bars {
-		fmt.Printf("%s[2K\r%s\n", esc, b.renderLine(titleWidth))
+	for _, b := range bars {
+		lines = append(lines, b.renderLine(titleWidth))
 	}
-	now := len(progressRenderer.bars)
-	for i := now; i < prev; i++ {
-		fmt.Printf("%s[2K\r\n", esc)
+	return lines
+}
+
+func (b *progressBar) completionPercent() int64 {
+	if b.total <= 0 {
+		return 0
 	}
-	if prev > now {
-		fmt.Printf("%s[%dA", esc, prev-now)
-	}
-	progressRenderer.lines = now
+	current := min(b.current, b.total)
+	return current * 100 / b.total
 }
 
 // displayWidth returns the number of terminal columns s occupies, counting CJK

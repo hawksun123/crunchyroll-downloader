@@ -19,6 +19,20 @@ func TestProgressBarRenderLine(t *testing.T) {
 	}
 }
 
+func TestProgressLinesKeepsWorkerStatusAboveBars(t *testing.T) {
+	bars := []*progressBar{
+		{title: "Downloading video", total: 10},
+		{title: "Downloading audio", total: 10},
+	}
+	lines := progressLines("Workers: 12 (auto-tuned)", bars)
+	if len(lines) != 3 || lines[0] != "Workers: 12 (auto-tuned)" {
+		t.Fatalf("progressLines() = %v, want worker status followed by two bars", lines)
+	}
+	if !strings.HasPrefix(lines[1], "Downloading video") || !strings.HasPrefix(lines[2], "Downloading audio") {
+		t.Fatalf("progressLines() = %v, want progress bars after the status", lines)
+	}
+}
+
 func TestProgressBarRenderLineClampsAndHidesDetail(t *testing.T) {
 	bar := &progressBar{title: "video", label: "segments", total: 100, current: 150}
 	line := bar.renderLine(displayWidth("video"))

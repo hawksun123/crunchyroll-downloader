@@ -221,6 +221,31 @@ func TestStreamSegmentsNoURLs(t *testing.T) {
 	}
 }
 
+func TestStreamSegmentsContinuesAfterBenchmarkedSegments(t *testing.T) {
+	urls := segmentURLs(12)
+	const sampled = 4
+	var w lockedBuffer
+	for i := 0; i < sampled; i++ {
+		if _, err := w.Write(segmentBody(i)); err != nil {
+			t.Fatalf("writing benchmark segment %d: %v", i, err)
+		}
+	}
+
+	err := streamSegmentsFrom(&w, urls, func(url string) ([]byte, error) {
+		i := indexOf(t, url)
+		if i < sampled {
+			t.Errorf("fetched already benchmarked segment %d again", i)
+		}
+		return segmentBody(i), nil
+	}, nil, sampled, 3)
+	if err != nil {
+		t.Fatalf("streamSegmentsFrom returned %v, want nil", err)
+	}
+	if got, want := w.Bytes(), wantConcatenated(len(urls)); !bytes.Equal(got, want) {
+		t.Fatalf("output mismatch: got %d bytes, want %d", len(got), len(want))
+	}
+}
+
 func TestStreamSegmentsReportsProgress(t *testing.T) {
 	const total = 50
 	var w lockedBuffer
